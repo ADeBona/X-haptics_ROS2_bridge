@@ -147,6 +147,15 @@ class KinovaHapticBridge(Node):
         self.recovery_lock = threading.Lock()
 
         self.tare = TareEstimator(self.tare_samples)
+        # Auto-tare on launch: without this, the offset starts at 0.0 and the
+        # very first wrench samples are sent through untared. Real F/T
+        # sensors carry enough zero-offset/mounting bias on this axis that
+        # tau_screw is already past tau_max at rest, which saturates u to
+        # +/-1 and pins the pad at full pressure_span regardless of robot
+        # pose - see push_to_arduino's _tare_ready gate for the other half of
+        # the fix (holding the pad at 0 kPa while this first capture runs).
+        self.tare.start_tare()
+        self._tare_ready = False
         self.latest = None   # Sample, set by on_wrench once data has arrived
         self.csv_logger = ScrewTorqueCsvLogger(self.csv_log_path)
         self._last_wrench_process_time = 0.0   # monotonic; see WRENCH_PROCESS_PERIOD_S
@@ -176,6 +185,10 @@ class KinovaHapticBridge(Node):
             f'tau_deadband={self.tau_deadband}, '
             f'tau_max={self.tau_max}, auto_recover={self.auto_recover}, '
             f'csv_log_path={self.csv_log_path}')
+        self.get_logger().info(
+            f'Auto-taring on startup: keep the arm at rest for the next '
+            f'{self.tare_samples} samples (~{self.tare_samples * WRENCH_PROCESS_PERIOD_S:.1f}s) '
+            f'- pad held at 0 kPa until it completes')
 
         self.create_timer(OUTPUT_PERIOD_S, self.push_to_arduino)
         self.create_timer(KEEPALIVE_PERIOD_S, self.keepalive)
@@ -338,6 +351,7 @@ class KinovaHapticBridge(Node):
             self.lever_L, self.lever_sign)
 
         if self.tare.feed(st.tau_screw):
+            self._tare_ready = True
             self.get_logger().info(f'Tare captured: offset={self.tare.offset:.4f} Nm')
 
         # tighten_sign is applied last, after tare - it only decides which
@@ -386,7 +400,12 @@ class KinovaHapticBridge(Node):
 
     def on_reset_tare(self, _msg: Empty):
         self.tare.reset()
-        self.get_logger().info('Tare offset reset to 0')
+        # reset() drops the offset straight to 0.0, which is the same "raw,
+        # untared" state as at startup - hold the pad at 0 kPa (see
+        # push_to_arduino) until a fresh ~/tare completes rather than
+        # commanding off the now-zeroed offset.
+        self._tare_ready = False
+        self.get_logger().info('Tare offset reset to 0 - pad held at 0 kPa until next ~/tare')
 
     # ---------------- fixed-rate writer ----------------
 
@@ -395,9 +414,19 @@ class KinovaHapticBridge(Node):
         if s is None:
             return
 
+        # Hold at 0 kPa until the startup auto-tare (see __init__) has
+        # actually landed. Without this, the untared tau_screw during that
+        # first ~1 s window is whatever the sensor's raw bias is - usually
+        # enough to saturate u and command full pressure_span - and it would
+        # go out over serial before anyone asked for anything.
+        if not self._tare_ready:
+            pA, pB = 0.0, 0.0
+        else:
+            pA, pB = s.pA, s.pB
+
         # Only group_A is wired to hardware today (one channel = the
         # tightening direction). group_B is logged for validation only.
-        command = f'{s.pA:.2f}'
+        command = f'{pA:.2f}'
         if command != self.last_sent:
             self.last_sent = command
             self.send(command)
@@ -405,7 +434,7 @@ class KinovaHapticBridge(Node):
         # Published unconditionally at the 20 Hz output rate, including when
         # the command is unchanged and no serial write happens - a bag needs
         # the commanded value at every tick, not only at the transitions.
-        self.pad_target_pub.publish(self._vec3(s.stamp, s.pA, s.pB, 0.0))
+        self.pad_target_pub.publish(self._vec3(s.stamp, pA, pB, 0.0))
 
         fx, fy, fz = s.force
         tx, ty, tz = s.torque

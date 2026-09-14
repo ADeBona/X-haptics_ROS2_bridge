@@ -257,8 +257,12 @@ The sensor axis mapping (`axis_vertical`, `axis_lateral`, `lever_sign`) is
 one-motion-at-a-time walkthrough with what to watch for at each step, see
 [`AXIS_CALIBRATION.md`](AXIS_CALIBRATION.md). Short version:
 
-1. Start the bridge with the arm at rest, not touching anything. Trigger a
-   tare so the frozen offset is captured against the true at-rest reading:
+1. Start the bridge with the arm at rest, not touching anything. It
+   auto-tares on launch: `TareEstimator` starts collecting immediately, the
+   pad is held at 0 kPa for the first `tare_samples` samples
+   (`tare_samples` at 20 Hz ≈ 1 s), and the log shows `Auto-taring on
+   startup: keep the arm at rest for the next N samples`. If the arm isn't
+   genuinely at rest during that window, re-tare manually once it is:
 
    ```bash
    ros2 topic pub /kinova_haptic_bridge/tare std_msgs/msg/Empty "{}" --once
@@ -292,6 +296,10 @@ Reset the offset back to zero at any point with:
 ```bash
 ros2 topic pub /kinova_haptic_bridge/reset_tare std_msgs/msg/Empty "{}" --once
 ```
+
+This also re-arms the 0 kPa hold, the same as at startup — the pad stays at
+0 kPa until the next `~/tare` completes rather than commanding off the
+freshly-zeroed offset.
 
 ***
 

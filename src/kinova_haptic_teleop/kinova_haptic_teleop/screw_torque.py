@@ -101,6 +101,10 @@ class TareEstimator:
         self._collecting = True
         self._buffer = []
 
+    @property
+    def is_collecting(self):
+        return self._collecting
+
     def reset(self):
         """Stop any capture in progress and zero the offset."""
         self._collecting = False

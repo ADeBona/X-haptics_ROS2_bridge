@@ -11,12 +11,12 @@
     axis_lateral: 1
     lever_L: 0.15
     lever_sign: 1 
-    tighten_sign: -1   # TODO confirm: +1 keeps tightening reading positive as-is,
+    tighten_sign: -1   
 
     # Pad mapping
     tau_deadband: 0.025
     tau_max: 2.5
-    pressure_bias: 0.0
+    pressure_bias: 0.2
     pressure_span: 40.0
 
     # Tare (~/tare, ~/reset_tare)
