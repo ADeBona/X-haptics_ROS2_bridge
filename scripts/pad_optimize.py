@@ -282,7 +282,7 @@ def main():
 
     best = int(np.argmin(y))
     T_max_opt, T_min_opt = X_raw[best]
-    print(f'\n=== OPTIMUM ===')
+    print('\n=== OPTIMUM ===')
     print(f'  T_max      = {T_max_opt:.0f} ms')
     print(f'  T_min      = {T_min_opt:.0f} ms')
     print(f'  score      = {y[best]:.3f}')

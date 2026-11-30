@@ -60,23 +60,47 @@ deflation strategy that approximates proportional control using binary valves.
 
 ### Data flow
 
+Real mode (`kinova_haptic_bridge`):
+
+```mermaid
+flowchart LR
+    W["F/T wrench<br/>WrenchStamped"] --> D["decimate<br/>to 20 Hz"]
+    D --> S["screw torque<br/>τ_v + sign·L·f_lat"]
+    S --> T["tare and<br/>tighten_sign"]
+    T --> U["u = deadband /<br/>saturation, ±1"]
+    U --> P["pA, pB<br/>bias + span·u"]
+    P -- "pA only" --> A["Arduino<br/>serial, 20 Hz"]
+    A --> PAD["pads"]
+    A -- "telemetry" --> R["/pressure/actual_kpa<br/>/pressure/target_kpa_echo"]
+```
+
 | Stage | Signal | Range |
 |-------|--------|-------|
-| Robot F/T sensor | torque | ±5 Nm |
-| ROS topic | `Float32` (or `WrenchStamped`) | ±5 Nm |
-| Bridge mapping | `abs(τ)/5.0 × 50.0` | 0–50 kPa |
-| Serial to Arduino | ASCII, e.g. `"32.50\n"` | 0–60 kPa (clamped) |
+| Robot F/T sensor | `geometry_msgs/WrenchStamped` | sensor dependent |
+| Screw torque | `tau_screw = tau_vertical + lever_sign · lever_L · f_lateral` | Nm |
+| Normalised command | `u = sign(τ) · clamp((abs(τ) − tau_deadband) / (tau_max − tau_deadband), 0, 1)` | −1 … 1 |
+| Pad targets | `pA = bias + span · max(u, 0)`, `pB = bias + span · max(−u, 0)` | 0.2–40.2 kPa with `bridge_real.yaml` |
+| Serial to Arduino | ASCII, e.g. `"32.50\n"` | 0–60 kPa (clamped by firmware) |
 | Arduino telemetry | `"Target:32.50, Actual:31.88"` | 20 Hz |
 
-Note the mapping uses `abs()`: both pads share one air line, so the system
-renders torque **magnitude**, not direction. Directionality comes from pad
-placement on the forearm, not differential pressure.
+![Torque-to-pressure mapping](docs/pad_mapping.png)
+
+Only group A (tightening) is wired to the single pneumatic channel; group B is
+computed and logged for when a second channel exists. Regenerate the plot
+with `python3 scripts/plot_pad_mapping.py` after changing the mapping
+parameters.
+
+Sim mode (`kinova_haptic_bridge_sim`) maps a scalar `Float32` torque directly:
+`min(abs(τ) / sim_max_torque × max_pressure, max_pressure)`, with defaults
+5 Nm and 50 kPa. Both pads share one air line, so it renders torque
+**magnitude**, not direction.
 
 ### ROS topics
 
 | Topic | Type | Direction | Purpose |
 |-------|------|-----------|---------|
-| `/kinova/sim_torque` | `std_msgs/Float32` | bridge subscribes | torque input |
+| `/kinova/sim_torque` | `std_msgs/Float32` | sim bridge subscribes | torque input, bench test |
+| `/ft_sensor_link/wrench` | `geometry_msgs/WrenchStamped` | real bridge subscribes | F/T input (`wrench_topic` parameter) |
 | `/pressure/actual_kpa` | `std_msgs/Float32` | bridge publishes | measured pressure |
 | `/pressure/target_kpa_echo` | `std_msgs/Float32` | bridge publishes | target as confirmed by the Arduino |
 | `/haptic/screw_torque` | `geometry_msgs/Vector3Stamped` | real bridge publishes | extracted screw-axis torque |
@@ -260,6 +284,13 @@ The bounds 164/95 ms were found by hardware-in-the-loop parameter search
 against the MSE of the descent versus an ideal linear ramp mirroring the
 measured ~2.5 s inflation transient.
 
+![Inflation and reverse-PFM deflation of pad v2](pads/pad_smooth/symmetry.png)
+
+Measured inflation (bang-bang pump), hold and reverse-PFM deflation of pad v2
+(55×30×5 mm, Shore 10). Data and the other characterised pads are in
+[`pads/`](pads/); see [GUIDE.md](GUIDE.md) §8–§11 for the characterisation
+procedure.
+
 ### Non-blocking implementation
 
 The PFM state machine is driven by `millis()`, not `delay()`. This matters: an
@@ -404,8 +435,11 @@ src/kinova_haptic_teleop/
 ├── resource/kinova_haptic_teleop        # ament index marker (empty file)
 └── kinova_haptic_teleop/
     ├── __init__.py
-    ├── fake_torque_pub.py
-    └── kinova_haptic_bridge.py
+    ├── fake_torque_pub.py               # keyboard torque simulator
+    ├── kinova_haptic_bridge.py          # real robot: WrenchStamped -> pads
+    ├── kinova_haptic_bridge_sim.py      # bench test: Float32 -> pads
+    ├── screw_torque.py                  # ROS-free mapping, unit-tested
+    └── pad_csv_logger.py
 ```
 
 `ament_python` build type. The `entry_points` block in `setup.py` is what makes
@@ -416,6 +450,7 @@ entry_points={
     'console_scripts': [
         'fake_torque_pub = kinova_haptic_teleop.fake_torque_pub:main',
         'kinova_haptic_bridge = kinova_haptic_teleop.kinova_haptic_bridge:main',
+        'kinova_haptic_bridge_sim = kinova_haptic_teleop.kinova_haptic_bridge_sim:main',
     ],
 },
 ```
@@ -437,7 +472,7 @@ internal buffer, after which `select()` reports no data pending. Arrow keys are
 3-byte escape sequences (`ESC [ A`) and get desynchronised, so keypresses are
 silently lost.
 
-### `kinova_haptic_bridge`
+### `kinova_haptic_bridge_sim`
 
 - Subscribes `/kinova/sim_torque` (`Float32`)
 - Maps `min(abs(τ)/5.0 × 50.0, 50.0)` → kPa
@@ -451,12 +486,23 @@ Deduplicating writes reduces serial traffic from 10 Hz of identical commands to
 only genuine changes, and makes a stray second publisher immediately visible —
 the log alternates between two values instead of looking like normal operation.
 
-Parameters:
+Parameters: `serial_port` (`/dev/ttyACM0`), `baud_rate` (`115200`),
+`sim_topic`, `sim_max_torque` (5.0 Nm), `max_pressure` (50 kPa).
 
-| Parameter | Default |
-|-----------|---------|
-| `serial_port` | `/dev/ttyACM0` |
-| `baud_rate` | `115200` |
+### `kinova_haptic_bridge`
+
+The bridge for the real robot. It subscribes to a `WrenchStamped` topic
+(best-effort QoS, so it matches sensors publishing either way), extracts the
+screw-axis torque, tares it on startup (pad held at 0 kPa until the tare
+completes), maps it to pad pressure as in §1, and writes to the Arduino at
+20 Hz. It also publishes the derived topics of §1 and logs every tick to CSV.
+
+If telemetry stops for 3 s, or a serial read or write fails, it forces a USB
+re-enumeration and reconnects (`auto_recover`, needs the privileged container).
+
+Topics `~/tare` and `~/reset_tare` (`std_msgs/Empty`) re-run or clear the tare.
+All parameters and their meaning are in [GUIDE.md §4](GUIDE.md) and
+`config/bridge_real.yaml`.
 
 ---
 
@@ -484,25 +530,26 @@ Expected:
 ```
 kinova_haptic_teleop fake_torque_pub
 kinova_haptic_teleop kinova_haptic_bridge
+kinova_haptic_teleop kinova_haptic_bridge_sim
 ```
 
 Rebuild after editing Python sources (`colcon build` again). The bind-mount
 means files sync instantly, but `ros2 run` executes the installed copy.
 
-### Normal operation
+### Bench test (no robot)
 
-**Terminal 1 — bridge**
+**Terminal 1 — sim bridge**
 
 ```bash
 docker exec -it kinova_haptic_humble bash
 source install/setup.bash
-ros2 run kinova_haptic_teleop kinova_haptic_bridge
+ros2 run kinova_haptic_teleop kinova_haptic_bridge_sim
 ```
 
 With a non-default port:
 
 ```bash
-ros2 run kinova_haptic_teleop kinova_haptic_bridge --ros-args -p serial_port:=/dev/ttyACM1
+ros2 run kinova_haptic_teleop kinova_haptic_bridge_sim --ros-args -p serial_port:=/dev/ttyACM1
 ```
 
 **Terminal 2 — torque input**
@@ -531,6 +578,17 @@ ros2 topic pub /kinova/sim_torque std_msgs/msg/Float32 "{data: 1.0}" -r 10   # �
 
 Test deflation between two **non-zero** targets. A target of 0 triggers the
 full-purge branch, not PFM.
+
+### With the robot
+
+```bash
+ros2 run kinova_haptic_teleop kinova_haptic_bridge --ros-args \
+  --params-file /config/bridge_real.yaml
+```
+
+Keep the arm at rest for about one second after start, while the tare is
+captured. See [GUIDE.md §3–§6](GUIDE.md) for the full procedure, monitoring and
+axis confirmation.
 
 ### Direct serial test (bypasses ROS entirely)
 
@@ -615,10 +673,8 @@ did not — check firewall rules on UDP 7400–7500.
 
 ### 8.2 Message type
 
-`fake_torque_pub` publishes `std_msgs/Float32`. A real F/T sensor almost
-certainly publishes `geometry_msgs/WrenchStamped`.
-
-Confirm before editing:
+The real bridge expects `geometry_msgs/WrenchStamped`, which is what F/T
+sensors normally publish. Confirm the topic and type:
 
 ```bash
 ros2 topic info /<their_topic> --verbose
@@ -626,66 +682,33 @@ ros2 interface show geometry_msgs/msg/WrenchStamped
 ros2 topic echo /<their_topic> --once
 ```
 
-Then in `kinova_haptic_bridge.py`:
+Then set the topic, no code changes needed:
 
-```python
-# Replace the Float32 import
-from geometry_msgs.msg import WrenchStamped
-
-# Replace the subscription
-self.create_subscription(
-    WrenchStamped,
-    '/your/actual/topic',        # ← their topic name
-    self.on_torque_received,
-    10)
-
-# Replace the callback signature and first line
-def on_torque_received(self, msg: WrenchStamped):
-    tau = msg.wrench.torque.z     # ← choose the relevant axis
-    pressure = min(abs(tau) / self.max_torque * self.max_pressure,
-                   self.max_pressure)
-    # ... rest unchanged
+```bash
+ros2 run kinova_haptic_teleop kinova_haptic_bridge --ros-args \
+  --params-file /config/bridge_real.yaml -p wrench_topic:=/<their_topic>
 ```
 
-Add the dependency to `package.xml`:
+**Choosing the axis.** `axis_vertical` selects the torque component about the
+screw axis and `axis_lateral` the force component used for the lever-arm
+correction. Which ones apply depends on the sensor's mounting frame. Echo the
+topic while twisting and pushing the end effector and watch which components
+respond; [AXIS_CALIBRATION.md](AXIS_CALIBRATION.md) describes the procedure,
+including `lever_sign` and `tighten_sign`.
 
-```xml
-<exec_depend>geometry_msgs</exec_depend>
-```
+**Scaling.** `tau_max` is the torque that saturates the pads and
+`tau_deadband` the torque below which nothing is rendered. Measure the real
+signal's range first: if the task produces ±0.5 Nm and `tau_max` is 2.5 Nm, the
+pads barely inflate and the interface feels dead.
 
-Then `colcon build` and rerun.
-
-**Choosing the axis.** `msg.wrench.torque` has x, y and z. Which one corresponds
-to the motion you want to render depends on the sensor's mounting frame. Echo
-the topic while moving the arm along each axis and watch which component
-responds.
-
-**Scaling.** `max_torque = 5.0` assumes ±5 Nm saturates the display. Measure the
-real signal's range first — if the sensor typically reads ±0.5 Nm, the mapping
-produces almost no pressure and the interface feels dead. Adjust `max_torque` to
-the actual working range.
-
-**QoS.** Sensor streams are frequently published with `BEST_EFFORT` reliability.
-The default subscription is `RELIABLE`, and a reliable subscriber will **not**
-match a best-effort publisher — the topic appears in `ros2 topic list` but no
-callback ever fires. Check with `ros2 topic info <topic> --verbose` and if
-needed:
-
-```python
-from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
-
-qos = QoSProfile(
-    reliability=ReliabilityPolicy.BEST_EFFORT,
-    history=HistoryPolicy.KEEP_LAST,
-    depth=10)
-
-self.create_subscription(WrenchStamped, '/your/topic',
-                         self.on_torque_received, qos)
-```
+**QoS.** The wrench subscription is best-effort, so it matches both reliable
+and best-effort publishers. If `ros2 topic hz` shows data but the bridge logs
+nothing, check the domain ID and the DDS configuration instead.
 
 **Safety.** A real sensor can produce spikes and noise. The firmware clamps to
-`MAX_PRESSURE = 60.0` and the bridge clamps to 50 kPa, but consider adding a
-rate limit or low-pass filter in the callback before deploying on a person.
+`MAX_PRESSURE = 60.0`, and the real bridge never commands more than
+`pressure_bias + pressure_span` (40.2 kPa with `bridge_real.yaml`). Consider a
+rate limit or low-pass filter on the torque before deploying on a person.
 
 ---
 
@@ -849,17 +872,29 @@ bridge (`parse_telemetry()` rejects them), but keep one firmware in service.
 ## Repository Layout
 
 ```
-kinova_haptic_ws/
+x-haptics_ROS2_bridge/
 ├── arduino/
-│   ├── pressure_tracker/
-│   │   └── pressure_tracker.ino
-│   └── pressure_tracker_latency/          # optional, measurement only
-│       └── pressure_tracker_latency.ino
+│   ├── flash_arduino.sh
+│   ├── pressure_tracker/                  # teleoperation firmware
+│   ├── pressure_tracker_simple/
+│   ├── pressure_tracker_latency/          # optional, measurement only
+│   └── pad_characterisation/              # characterisation rig firmware
 ├── config/
+│   ├── bridge_real.yaml                   # real bridge parameters
 │   └── cyclonedds.xml
 ├── docker/
 │   ├── Dockerfile
 │   └── docker-compose.yml
+├── docs/
+│   └── pad_mapping.png                    # generated by scripts/plot_pad_mapping.py
+├── pads/                                  # characterisation data per pad
+├── scripts/
+│   ├── pad_logger.py
+│   ├── pad_optimize.py
+│   ├── plot_characterisation.py
+│   ├── plot_pad_mapping.py
+│   ├── replay_screw_torque_bag.py
+│   └── usb_reset.py
 ├── src/
 │   └── kinova_haptic_teleop/
 │       ├── package.xml
@@ -868,10 +903,16 @@ kinova_haptic_ws/
 │       ├── kinova_haptic_teleop/
 │       │   ├── __init__.py
 │       │   ├── fake_torque_pub.py
-│       │   └── kinova_haptic_bridge.py
+│       │   ├── kinova_haptic_bridge.py
+│       │   ├── kinova_haptic_bridge_sim.py
+│       │   ├── screw_torque.py
+│       │   └── pad_csv_logger.py
 │       └── test/
 │           ├── test_screw_torque.py
 │           └── latency_probe.py           # standalone, not installed
+├── AXIS_CALIBRATION.md
+├── GUIDE.md                               # day-to-day commands
+├── git_push.sh
 ├── .gitignore
 └── README.md
 ```

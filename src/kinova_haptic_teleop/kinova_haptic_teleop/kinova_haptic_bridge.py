@@ -40,6 +40,7 @@ from collections import namedtuple
 
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import Float32, Empty
 from geometry_msgs.msg import WrenchStamped, Vector3Stamped
 import serial
@@ -175,7 +176,11 @@ class KinovaHapticBridge(Node):
         self.pad_target_pub = self.create_publisher(
             Vector3Stamped, '/haptic/pad_target_kpa', 10)
 
-        self.create_subscription(WrenchStamped, self.topic, self.on_wrench, 10)
+        # Best-effort subscription: it matches both best-effort and reliable
+        # publishers, while a reliable one silently never matches a sensor
+        # that publishes best-effort. Samples are decimated anyway.
+        self.create_subscription(
+            WrenchStamped, self.topic, self.on_wrench, qos_profile_sensor_data)
         self.create_subscription(Empty, '~/tare', self.on_tare, 10)
         self.create_subscription(Empty, '~/reset_tare', self.on_reset_tare, 10)
         self.get_logger().info(
@@ -306,9 +311,13 @@ class KinovaHapticBridge(Node):
                 self.recovering = False
 
     def supervise(self):
-        if not self.auto_recover or self.recovering or not self.connected:
+        if not self.auto_recover or self.recovering:
             return
-        if time.time() - self.last_telemetry > STALL_TIMEOUT_S:
+        # A failed read or write sets connected = False and stops telemetry,
+        # so a lost connection has to trigger recovery too, not only a stall
+        # on a link that still looks open.
+        stalled = time.time() - self.last_telemetry > STALL_TIMEOUT_S
+        if not self.connected or stalled:
             self.recovering = True
             threading.Thread(target=self._recover, daemon=True).start()
 
@@ -370,9 +379,9 @@ class KinovaHapticBridge(Node):
             tau_screw=st.tau_screw, tau_tared=tau_tared,
             tau_perp_mag=st.tau_perp_mag, u=u, pA=pA, pB=pB)
 
-        # Published at the F/T sensor's own rate, one message per input
-        # sample - the extracted screw component at full fidelity, not
-        # decimated to the 20 Hz serial cadence.
+        # Published once per processed sample, i.e. at the decimated
+        # WRENCH_PROCESS_PERIOD_S rate (20 Hz), not at the sensor's own rate.
+        # The raw wrench topic can be recorded alongside for full rate.
         self.torque_pub.publish(self._vec3(stamp, st.tau_raw, st.tau_screw, tau_tared))
 
     def _source_stamp(self, stamp):

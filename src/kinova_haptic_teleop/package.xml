@@ -4,7 +4,7 @@
   <name>kinova_haptic_teleop</name>
   <version>0.0.1</version>
   <description>Teleoperation bridge for chi-haptics pneumatic interface</description>
-  <maintainer email="haptic@todo.todo">haptic</maintainer>
+  <maintainer email="106381184+ADeBona@users.noreply.github.com">Alessio De Bona</maintainer>
   <license>MIT</license>
 
   <exec_depend>rclpy</exec_depend>

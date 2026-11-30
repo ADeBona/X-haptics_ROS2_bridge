@@ -499,7 +499,14 @@ If the port is clean and it's still silent, the cause is nested TTYs (tmux insid
 
 ## 14. Daily commit
 
-`[HOST]`:
+`[HOST]`, once per machine, so commits are linked to the GitHub account:
+
+```bash
+git config --global user.name "Alessio De Bona"
+git config --global user.email "106381184+ADeBona@users.noreply.github.com"
+```
+
+Then:
 
 ```bash
 cd ~/kinova_haptic_ws
